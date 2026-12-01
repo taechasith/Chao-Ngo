@@ -2,6 +2,7 @@
 
 import { caseRoutes, scaleDescription } from "../../lib/question-pack";
 import { useAiPreparation } from "../../lib/client/use-ai-preparation";
+import { fetchWithDatabaseRetry } from "../../lib/client/database-retry.mjs";
 import { type AiPreparation } from "../../lib/ai-preparation";
 import { AiCompanionNotice } from "./ai-companion-notice";
 import Link from "next/link";
@@ -9,7 +10,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useLiveQuestionnaire, compatibleQuestion } from "../../lib/client/use-live-questionnaire";
 import { useAnswerAutosave } from "../../lib/client/use-answer-autosave";
-import { aiChatUploadConsentVersion } from "../../lib/server/research-consent-copy";
+import { aiPdfPolicyTh, maxAiPdfFiles } from "../../lib/submission-ai-policy";
+import { hasPdfStructure } from "../../lib/server/storage/pdf-validation";
+import { GameFeedbackPanel } from "./game-feedback-panel";
+import { useGameFeedback } from "../../lib/client/use-game-feedback";
 import { InvestigativeAction } from "./investigative-action";
 import { Panel, StatusBadge } from "./panel";
 
@@ -35,7 +39,6 @@ export type QuestionForm = {
 
 type UploadSummary = { bytes: number; id: string; original_name: string; status: string };
 type UploadKind = "ai_chat_pdf";
-type SelectedFile = { bytes: number; name: string };
 
 type SubmissionRequirements = {
   allowedAnswerAttachmentExtensions: string[];
@@ -52,7 +55,6 @@ type SubmissionRequirements = {
 
 type SubmissionPayload = {
   preparation: AiPreparation;
-  acknowledgement: { acknowledged_at: string } | null;
   answerForm: QuestionForm | null;
   posttestForm: QuestionForm | null;
   previousAnswerForm?: QuestionForm | null;
@@ -64,6 +66,7 @@ type SubmissionPayload = {
   upload: UploadSummary | null;
   uploads: {
     aiChatPdf: UploadSummary | null;
+    aiChatPdfs: UploadSummary[];
     answerAttachment: UploadSummary | null;
   };
 };
@@ -144,7 +147,11 @@ function choices(value: unknown): Choice[] {
 function thaiError(code: string): string {
   const messages: Record<string, string> = {
     QUESTIONNAIRE_UPDATED: "แอดมินแก้ไขคำถามแล้ว กรุณารออัปเดตและทบทวนคำตอบก่อนส่งอีกครั้ง",
-    AI_COMPANION_REQUIRED: "ต้องใช้ AI คู่คิดที่กำหนด และยืนยันการใช้งานด้านบนก่อนส่งคำตอบ",
+    AI_USAGE_REQUIRED: "กรุณาระบุว่าคุณได้ใช้ AI หรือไม่",
+    AI_CHAT_PDF_REQUIRED: "กรุณาแนบ PDF บทสนทนากับ AI อย่างน้อย 1 ไฟล์",
+    REMOVE_AI_PDFS_FIRST: "กรุณาลบไฟล์ AI ที่แนบไว้ก่อนส่งในสถานะไม่ได้ใช้ AI",
+    UPLOAD_NOT_FOUND: "ไม่พบไฟล์นี้ กรุณารีเฟรชรายการ",
+    PRIVATE_STORAGE_INTEGRITY_FAILED: "ไฟล์ที่เก็บไม่ตรงกับไฟล์ต้นฉบับ กรุณาลองอัปโหลดอีกครั้ง",
     AI_CHAT_LINK_REQUIRED: "กรุณาใส่ลิงก์แชร์บทสนทนากับ AI ที่ขึ้นต้นด้วย https://",
     CASE_PRETEST_REQUIRED: "กรุณาตอบแบบทดสอบก่อนเล่นของคดีนี้ก่อนเปิดหน้าส่งคำตอบ",
     SUBMISSION_ANSWERS_INCOMPLETE: "กรุณาตอบคำถามที่จำเป็นให้ครบก่อนส่ง",
@@ -165,14 +172,9 @@ function thaiError(code: string): string {
     SUBMISSION_CHANGED: "สถานะการส่งคำตอบเปลี่ยนไป กรุณารีเฟรชหน้าแล้วลองใหม่",
     UNAUTHENTICATED: "เข้าสู่ระบบก่อนส่งคำตอบ",
     UPLOAD_KIND_INVALID: "ชนิดไฟล์ที่ส่งไม่ถูกต้อง",
-    UPLOAD_LIMIT_REACHED: "มีไฟล์ประเภทนี้แนบไว้แล้ว",
+    UPLOAD_LIMIT_REACHED: "แนบ PDF ได้สูงสุด 3 ไฟล์ กรุณาลบหรือเลือกแทนที่ไฟล์เดิม",
   };
   return messages[code] ?? "ดำเนินการไม่สำเร็จ ตรวจสอบข้อมูลแล้วลองอีกครั้ง";
-}
-
-function uploadName(upload: UploadSummary | SelectedFile | null | undefined): string {
-  if (!upload) return "";
-  return "original_name" in upload ? upload.original_name : upload.name;
 }
 
 function hasAnswer(value: unknown): boolean {
@@ -181,7 +183,7 @@ function hasAnswer(value: unknown): boolean {
   return value !== null && value !== undefined;
 }
 
-function SubmissionStageRail({ stages }: { stages: { href: string; label: string }[] }) {
+function SubmissionStageRail({ stages }: { stages: { href: string; label: string; number: string }[] }) {
   const [activeStage, setActiveStage] = useState(stages[0]?.href ?? "");
   const stageIds = stages.map((stage) => stage.href.slice(1)).join("|");
 
@@ -197,7 +199,7 @@ function SubmissionStageRail({ stages }: { stages: { href: string; label: string
   }, [stageIds]);
 
   return <nav aria-label="ส่วนของแฟ้มส่งคำตอบ" className="player-form-stages">
-    {stages.map((stage, index) => <a aria-current={activeStage === stage.href ? "step" : undefined} href={stage.href} key={stage.href} onClick={() => setActiveStage(stage.href)}><span className="player-stage-number">{String(index + 1).padStart(2, "0")}</span><span className="player-stage-label">{stage.label}</span></a>)}
+    {stages.map(stage => <a aria-current={activeStage === stage.href ? "step" : undefined} href={stage.href} key={stage.href} onClick={() => setActiveStage(stage.href)}><span className="player-stage-number">{stage.number}</span><span className="player-stage-label">{stage.label}</span></a>)}
   </nav>;
 }
 
@@ -205,18 +207,18 @@ export function SubmitFlow({ initialSubgameId = "", assistantUrls }: { initialSu
   const [subgameId, setSubgameId] = useState(initialSubgameId);
   const [submission, setSubmission] = useState<SubmissionPayload | null>(null);
   const [answers, setAnswers] = useState<Record<string, unknown>>({});
-  const [acknowledged, setAcknowledged] = useState(false);
-  const [acknowledgementPending, setAcknowledgementPending] = useState(false);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
-  const [selectedFiles, setSelectedFiles] = useState<Partial<Record<UploadKind, SelectedFile>>>({});
+  const [failedFile, setFailedFile] = useState<{ file: File; replace?: string } | null>(null);
+  const [fileMessage, setFileMessage] = useState("");
+  const fileBusy = useRef(false);
   const [saving, setSaving] = useState(false);
-  const [aiPdfNotice, setAiPdfNotice] = useState("");
   const [researchReady, setResearchReady] = useState<boolean | null>(null);
   const { saver, status: answerSaveState, pendingCount } = useAnswerAutosave(setMessage);
   const ai = useAiPreparation(submission?.submissionId, submission?.preparation, submission?.status === "draft");
+  const feedback = useGameFeedback(submission?.status === "draft" ? submission.submissionId : undefined);
   const completedSessions = useRef(new Set<string>());
   const answersRef = useRef<Record<string, unknown>>({});
   const submissionRef = useRef<SubmissionPayload | null>(null);
@@ -252,7 +254,8 @@ export function SubmitFlow({ initialSubgameId = "", assistantUrls }: { initialSu
     setSubgameId(selectedSubgameId);
     setLoading(true);
     setMessage("");
-    setSelectedFiles({});
+    setFailedFile(null);
+    setFileMessage("");
     completedSessions.current.clear();
     try {
       const response = await fetch("/api/submissions", {
@@ -267,7 +270,6 @@ export function SubmitFlow({ initialSubgameId = "", assistantUrls }: { initialSu
         return;
       }
       setSubmission(result.submission);
-      setAcknowledged(Boolean(result.submission.acknowledgement));
       const initial = {
         ...(result.submission.answerForm?.responses ?? {}),
         ...(result.submission.posttestForm?.responses ?? {}),
@@ -305,12 +307,10 @@ export function SubmitFlow({ initialSubgameId = "", assistantUrls }: { initialSu
       .then(async (response) => response.ok
         ? await response.json() as {
             collectionEnabled?: boolean;
-            notice?: { aiChatPdfConsentCheckboxLabel?: string };
           }
         : null)
       .then((payload) => {
         setResearchReady(Boolean(payload?.collectionEnabled));
-        if (payload?.notice?.aiChatPdfConsentCheckboxLabel) setAiPdfNotice(payload.notice.aiChatPdfConsentCheckboxLabel);
       })
       .catch(() => setResearchReady(false));
   }, []);
@@ -370,113 +370,96 @@ export function SubmitFlow({ initialSubgameId = "", assistantUrls }: { initialSu
     return true;
   }
 
-  async function updateAcknowledgement(next: boolean) {
+  async function uploadFile(file: File | undefined, replace?: string) {
     const current = submissionRef.current;
-    if (!current || acknowledgementPending || !current.requirements.requiresAiChatPdf) return;
-    setAcknowledgementPending(true);
-    try {
-      const response = await fetch(`/api/submissions/${current.submissionId}/acknowledgement`, {
-        body: next ? JSON.stringify({ acknowledged: true, consentVersion: aiChatUploadConsentVersion }) : undefined,
-        credentials: "same-origin",
-        headers: next ? { "Content-Type": "application/json" } : undefined,
-        method: next ? "POST" : "DELETE",
-      });
-      if (!response.ok) {
-        const result = await response.json().catch(() => ({})) as { code?: string };
-        setMessage(thaiError(result.code ?? ""));
-        return;
-      }
-      setAcknowledged(next);
-      setSubmission((value) => value ? {
-        ...value,
-        acknowledgement: next ? { acknowledged_at: new Date().toISOString() } : null,
-      } : value);
-    } catch {
-      setMessage("บันทึกการยืนยันไม่ได้ กรุณาลองอีกครั้ง");
-    } finally {
-      setAcknowledgementPending(false);
+    if (!current || !file || fileBusy.current || ai.aiCompanionUsed !== true) return;
+    setFailedFile(null);
+    if (file.size < 12 || file.size > maximumPdfBytes) { setFileMessage(thaiError("PDF_SIZE_INVALID")); return; }
+    if (!file.name.toLowerCase().endsWith(".pdf") || (file.type && file.type !== "application/pdf")) {
+      setFileMessage(thaiError("PDF_TYPE_INVALID")); return;
     }
-  }
 
-  async function uploadFile(kind: UploadKind, file?: File) {
-    const current = submissionRef.current;
-    if (!current || !file) return;
-    const maximumBytes = kind === "ai_chat_pdf" ? maximumPdfBytes : current.requirements.maxAnswerAttachmentBytes;
-    if (file.size > maximumBytes) {
-      setMessage(thaiError(kind === "ai_chat_pdf" ? "PDF_SIZE_INVALID" : "ANSWER_ATTACHMENT_SIZE_INVALID"));
-      return;
-    }
-    setSelectedFiles((value) => ({ ...value, [kind]: { bytes: file.size, name: file.name } }));
+    fileBusy.current = true;
     setUploading(true);
-    setUploadProgress(0);
-    setMessage("");
-    const form = new FormData();
-    form.set("file", file);
-    form.set("kind", kind);
+    setUploadProgress(null);
+    setFileMessage("กำลังตรวจสอบไฟล์และอัปโหลด…");
     try {
-      const result = await new Promise<{ body: UploadResponse; ok: boolean }>((resolve, reject) => {
+      if (!hasPdfStructure(new Uint8Array(await file.arrayBuffer()))) {
+        setFileMessage(thaiError("PDF_SIGNATURE_INVALID")); return;
+      }
+      if (!(await ai.flush())) throw new Error("AI_USAGE_REQUIRED");
+      const path = `/api/submissions/${current.submissionId}/uploads`;
+      const uploaded = await new Promise<UploadResponse["upload"]>((resolve, reject) => {
         const request = new XMLHttpRequest();
-        request.open("POST", `/api/submissions/${current.submissionId}/uploads`);
+        request.open("POST", path);
+        request.setRequestHeader("Content-Type", "application/pdf");
+        request.setRequestHeader("X-Upload-Kind", "ai_chat_pdf");
+        request.setRequestHeader("X-Upload-Name", encodeURIComponent(file.name));
+        if (replace) request.setRequestHeader("X-Replace-Upload", replace);
         request.responseType = "json";
-        request.withCredentials = true;
-        request.upload.addEventListener("progress", (event) => {
+        request.upload.addEventListener("progress", event => {
           if (event.lengthComputable) setUploadProgress(Math.round((event.loaded / event.total) * 100));
         });
         request.addEventListener("error", () => reject(new Error("UPLOAD_NETWORK_ERROR")));
         request.addEventListener("load", () => {
-          const body = typeof request.response === "object" && request.response
-            ? request.response as UploadResponse
-            : {};
-          resolve({ body, ok: request.status >= 200 && request.status < 300 });
+          const body = request.response as UploadResponse | null;
+          if (request.status >= 200 && request.status < 300 && body?.upload) resolve(body.upload);
+          else reject(new Error(body?.code ?? "UPLOAD_FAILED"));
         });
-        request.send(form);
+        request.send(file);
       });
-      if (!result.ok || !result.body.upload) {
-        setSelectedFiles((value) => {
-          const next = { ...value };
-          delete next[kind];
-          return next;
-        });
-        setMessage(thaiError(result.body.code ?? ""));
-        return;
-      }
-      const uploaded: UploadSummary = {
-        bytes: result.body.upload.bytes,
-        id: result.body.upload.id,
-        original_name: result.body.upload.name,
-        status: result.body.upload.status,
-      };
-      setSubmission((value) => {
-        if (!value) return value;
-        return { ...value, upload: uploaded, uploads: { ...value.uploads, aiChatPdf: uploaded } };
+      if (!uploaded) throw new Error("UPLOAD_FAILED");
+      const entry = { id: uploaded.id, bytes: uploaded.bytes, original_name: uploaded.name, status: uploaded.status };
+      setSubmission(value => {
+        if (value?.submissionId !== current.submissionId) return value;
+        const files = [entry, ...value.uploads.aiChatPdfs.filter(item => item.id !== replace && item.id !== entry.id)];
+        return { ...value, upload: entry, uploads: { ...value.uploads, aiChatPdf: entry, aiChatPdfs: files } };
       });
-      setSelectedFiles((value) => ({
-        ...value,
-        [kind]: { bytes: result.body.upload!.bytes, name: result.body.upload!.name },
-      }));
-      setUploadProgress(100);
-    } catch {
-      setSelectedFiles((value) => {
-        const next = { ...value };
-        delete next[kind];
-        return next;
-      });
-      setMessage("อัปโหลดไม่สำเร็จ ตรวจสอบเครือข่ายแล้วลองใหม่");
+      setFileMessage("บันทึก PDF แล้ว");
+    } catch (error) {
+      const code = error instanceof Error ? error.message : "UPLOAD_FAILED";
+      setFileMessage(code === "UPLOAD_NETWORK_ERROR" ? "อัปโหลดไม่สำเร็จ ตรวจสอบเครือข่ายแล้วลองใหม่" : thaiError(code));
+      setFailedFile({ file, replace });
     } finally {
+      fileBusy.current = false;
       setUploading(false);
       setUploadProgress(null);
+    }
+  }
+
+  async function removePdf(uploadId: string) {
+    const current = submissionRef.current;
+    if (!current || fileBusy.current) return;
+    fileBusy.current = true;
+    setUploading(true);
+    setFailedFile(null);
+    try {
+      const response = await fetchWithDatabaseRetry(`/api/submissions/${current.submissionId}/uploads/${uploadId}`, { method: "DELETE" });
+      if (!response.ok) throw new Error("remove failed");
+      setSubmission(value => {
+        if (value?.submissionId !== current.submissionId) return value;
+        const files = value.uploads.aiChatPdfs.filter(item => item.id !== uploadId);
+        return { ...value, upload: files[0] ?? null, uploads: { ...value.uploads, aiChatPdf: files[0] ?? null, aiChatPdfs: files } };
+      });
+      setFileMessage("ลบไฟล์แล้ว");
+    } catch {
+      setFileMessage("ยังลบไฟล์ไม่สำเร็จ กรุณาลองอีกครั้ง");
+    } finally {
+      fileBusy.current = false;
+      setUploading(false);
     }
   }
 
   async function finalize() {
     if (await live.refresh()) return;
     const current = submissionRef.current;
-    if (!current) return;
+    if (!current || fileBusy.current) return;
     setSaving(true);
     setMessage("");
     try {
-      if (!ai.aiCompanionUsed) { setMessage("ต้องใช้ AI คู่คิดที่กำหนด และยืนยันการใช้งานด้านบนก่อนส่งคำตอบ"); return; }
+      if (ai.aiCompanionUsed === null) { setMessage(thaiError("AI_USAGE_REQUIRED")); return; }
       if (!(await ai.flush())) { setMessage("ยังบันทึกข้อมูล AI ไม่ครบ กรุณาตรวจลิงก์หรือลองบันทึกใหม่ก่อนส่ง"); return; }
+      if (!(await feedback.flush())) { setMessage("ความคิดเห็นยังค้างบันทึก กรุณาลองบันทึกอีกครั้งก่อนส่ง"); return; }
       for (const form of [current.answerForm, current.posttestForm]) {
         if (form && !(await saver.flush(form.sessionId))) {
           setMessage("ยังมีคำตอบค้างบันทึก กรุณาลองอีกครั้งก่อนส่ง");
@@ -498,7 +481,7 @@ export function SubmitFlow({ initialSubgameId = "", assistantUrls }: { initialSu
         return;
       }
       setSubmission((value) => value ? {
-        ...value, status: "submitted", preparation: { aiCompanionUsed: ai.aiCompanionUsed, additionalAiLinks: ai.linksText.split(/\r?\n/).map(link => link.trim()).filter(Boolean) },
+        ...value, status: "submitted", preparation: { aiCompanionUsed: ai.aiCompanionUsed, researchConsent: ai.researchConsent, additionalAiLinks: ai.linksText.split(/\r?\n/).map(link => link.trim()).filter(Boolean) },
         answerForm: value.answerForm ? { ...value.answerForm, responses: { ...answersRef.current } } : null,
         posttestForm: value.posttestForm ? { ...value.posttestForm, responses: { ...answersRef.current } } : null,
       } : value);
@@ -590,20 +573,20 @@ export function SubmitFlow({ initialSubgameId = "", assistantUrls }: { initialSu
         const text = value === undefined || value === null ? "ไม่ได้กรอก" : Array.isArray(value) ? value.map(label).join(" · ") : label(value);
         return <article className="border border-white/15 p-4" key={question.id}><h3 className="text-sm leading-6 text-white/70">Q{String(index + 1).padStart(2, "0")} · {question.promptTh}</h3><p className="mt-3 whitespace-pre-wrap break-words text-sm leading-7 text-white">{text}</p></article>;
       })}</div></Panel>)}
-      {[submission.uploads.answerAttachment, submission.uploads.aiChatPdf].some(Boolean) ? <Panel><h2 className="font-display text-xl text-white">ไฟล์ที่บันทึกไว้</h2>{[submission.uploads.answerAttachment, submission.uploads.aiChatPdf].map(file => file ? <p className="mt-3 break-words text-sm text-white/75" key={file.id}>{file.original_name} · {formatFileSize(file.bytes)}</p> : null)}</Panel> : null}
+      {[submission.uploads.answerAttachment, ...submission.uploads.aiChatPdfs].some(Boolean) ? <Panel><h2 className="font-display text-xl text-white">ไฟล์ที่บันทึกไว้</h2>{[submission.uploads.answerAttachment, ...submission.uploads.aiChatPdfs].map(file => file ? <p className="mt-3 break-words text-sm text-white/75" key={file.id}>{file.original_name} · {formatFileSize(file.bytes)}</p> : null)}</Panel> : null}
     </div>;
   }
 
   const activeCase = caseForSubgameId(subgameId);
   const stages = [
-    { href: "#submission-stage-case", label: "คดีที่กำลังส่ง" },
-    ...(submission.answerForm ? [{ href: "#submission-stage-answer", label: "คำตอบ" }] : []),
-    ...(submission.posttestForm && submission.requirements.requiresPosttest ? [{ href: "#submission-stage-posttest", label: "post-test" }] : []),
-    ...(submission.requirements.requiresAiChatPdf ? [{ href: "#submission-stage-ai-pdf", label: "AI chat PDF" }] : []),
-    { href: "#submission-stage-final", label: "ตรวจสอบและส่ง" },
+    { href: "#submission-stage-case", label: "คดีที่กำลังส่ง", number: "01" },
+    ...(submission.answerForm ? [{ href: "#submission-stage-answer", label: "คำตอบ", number: "02" }] : []),
+    ...(submission.posttestForm && submission.requirements.requiresPosttest ? [{ href: "#submission-stage-posttest", label: "post-test", number: "03" }] : []),
+    { href: "#submission-stage-ai-pdf", label: "AI Chat PDF", number: "04" },
+    { href: "#submission-stage-feedback", label: "ประสบการณ์การเล่น", number: "05" },
+    { href: "#submission-stage-final", label: "ตรวจสอบและส่ง", number: "06" },
   ];
-  const aiChatPdf = selectedFiles.ai_chat_pdf ?? submission.uploads.aiChatPdf;
-  const finalRequiresAi = submission.requirements.requiresAiChatPdf;
+  const pdfs = submission.uploads.aiChatPdfs;
 
   return (
     <div className="player-content">
@@ -612,15 +595,7 @@ export function SubmitFlow({ initialSubgameId = "", assistantUrls }: { initialSu
         <h1>เมื่อคุณคิดว่ารู้คำตอบแล้ว</h1>
         <p className="text-sm text-white/65">แบบร่างบันทึกอัตโนมัติเมื่อคุณเปลี่ยนคำตอบ</p>
       </header>
-      <section aria-label="ขั้นตอนบังคับก่อนส่งคำตอบ" id="submission-stage-ai-required">
-        <AiCompanionNotice href={subgameId.startsWith("subgame-ka-") ? assistantUrls?.ka : assistantUrls?.node} />
-        <label className="mt-4 flex items-start gap-3 border border-white/20 bg-white/5 p-4 text-sm leading-6">
-          <input className="mt-1 size-4 accent-orange-300" type="checkbox" checked={ai.aiCompanionUsed} disabled={saving}
-            onChange={event => ai.change({ aiCompanionUsed: event.currentTarget.checked })} />
-          <span>ฉันได้คุยกับ AI คู่คิดที่กำหนดเพื่อทดสอบคำอธิบายของคดีนี้แล้ว <span className="text-orange-200">(จำเป็นก่อนส่ง)</span></span>
-        </label>
-        <p className="mt-3 text-sm text-white/65" role="status">{ai.status || "ยืนยันการใช้งานหลังคุยกับ AI แล้ว ระบบจะตรวจการยืนยันและไฟล์ที่จำเป็นก่อนรับคำตอบ"}</p>
-      </section>
+      <AiCompanionNotice href={subgameId.startsWith("subgame-ka-") ? assistantUrls?.ka : assistantUrls?.node} />
       <SubmissionStageRail stages={stages} />
         <div aria-live="polite" className="player-system-note">
           <p>{answerSaveState === "error" ? `มีคำตอบค้างบันทึก ${pendingCount} รายการ` : pendingCount ? "กำลังบันทึกคำตอบ…" : answerSaveState === "saved" ? "บันทึกคำตอบล่าสุดแล้ว" : "คำตอบจะบันทึกอัตโนมัติ"}</p>
@@ -673,56 +648,53 @@ export function SubmitFlow({ initialSubgameId = "", assistantUrls }: { initialSu
           stage="03"
         /></fieldset>
       ) : null}
-      {submission.requirements.requiresAiChatPdf ? (
-        <Panel className="player-submission-panel" data-guide="submit-ai-pdf" id="submission-stage-ai-pdf">
-          <span className="player-eyebrow">REQUIRED / AI CHAT PDF</span>
-          <h2 className="mt-2 font-display text-2xl text-white">ไฟล์ PDF บทสนทนากับ AI</h2>
-          <p className="mt-3 max-w-3xl text-sm leading-6 text-white/70">ไฟล์จะถูกเก็บในพื้นที่ส่วนตัวเพื่อวิเคราะห์งานวิจัยเท่านั้น กรุณาตรวจและลบข้อมูลส่วนบุคคลหรือข้อมูลลับของตนเองและผู้อื่นก่อนอัปโหลด จำกัดขนาดไม่เกิน 20 MB และไม่แสดงผ่านคลังไฟล์สาธารณะ</p>
-          <figure className="mt-5 max-w-sm border border-white/15 bg-black/25 p-2">
-            <img alt="ตัวอย่างการบันทึกบทสนทนา AI เป็น PDF" className="aspect-[16/9] w-full object-cover object-top" src="/ai-chat-pdf-instructions.png" />
-            <figcaption className="px-1 pt-2 text-xs leading-5 text-white/55">บันทึกบทสนทนากับ AI เป็น PDF แล้วเลือกไฟล์นั้นด้านล่าง</figcaption>
-          </figure>
-          <label className="mt-5 flex min-h-12 items-start gap-3 border border-white/15 p-3 text-sm leading-6 text-white/80">
-            <input checked={acknowledged} className="mt-1 size-4 accent-cyan-200" disabled={acknowledgementPending} onChange={(event) => void updateAcknowledgement(event.target.checked)} type="checkbox" />
-            <span>{aiPdfNotice || "ฉันเข้าใจว่าในการส่งคำตอบ ระบบจะขอให้ฉันอัปโหลดไฟล์ PDF บทสนทนากับ AI เพื่อใช้ในงานวิจัย และไฟล์ดังกล่าวจะถูกจัดเก็บในพื้นที่ส่วนตัว"}</span>
+      <Panel className="player-submission-panel" data-guide="submit-ai-pdf" id="submission-stage-ai-pdf">
+        <h2 className="font-display text-2xl text-white">ไฟล์ PDF บทสนทนากับ AI</h2>
+        <p className="mt-3 max-w-3xl text-sm leading-6 text-white/75">{aiPdfPolicyTh}</p>
+        <fieldset className="mt-4 grid gap-2" disabled={saving || uploading}>
+          <legend className="mb-2 font-semibold">คุณได้ใช้ AI ระหว่างสืบสวนคดีนี้หรือไม่</legend>
+          {[true, false].map(used => <label key={String(used)} className="flex min-h-10 items-center gap-2">
+            <input type="radio" name="ai-used" checked={ai.aiCompanionUsed === used}
+              onChange={() => { setFailedFile(null); setFileMessage(""); ai.change(used ? { aiCompanionUsed: true } : { aiCompanionUsed: false, researchConsent: false, linksText: "" }); }} />
+            {used ? "ใช้ AI" : "ไม่ได้ใช้ AI"}
+          </label>)}
+        </fieldset>
+        {ai.aiCompanionUsed === true ? <div className="mt-4 grid gap-4">
+          <p className="text-sm leading-6 text-white/75">ทีมวิจัยศึกษาวิธีตั้งคำถาม วิเคราะห์หลักฐาน และเรียนรู้ร่วมกับ AI จากไฟล์ที่คุณอนุญาตให้ใช้ ไฟล์ทุกฉบับเก็บในพื้นที่ส่วนตัว แนบได้สูงสุด {maxAiPdfFiles} ไฟล์ ขนาดไม่เกิน 20 MB ต่อไฟล์</p>
+          <label className="flex items-start gap-2 text-sm leading-6">
+            <input className="mt-1" type="checkbox" checked={ai.researchConsent} disabled={saving || uploading}
+              onChange={event => ai.change({ researchConsent: event.currentTarget.checked })} />
+            ฉันยินยอมให้ทีมวิจัยที่ได้รับอนุญาตนำไฟล์บทสนทนาของงานส่งนี้ไปใช้ในการวิจัย (สมัครใจ ส่งคำตอบได้แม้ไม่เลือก)
           </label>
-          {acknowledgementPending ? <p className="mt-3 text-sm text-white/65" role="status">กำลังบันทึกการยืนยัน…</p> : null}
-          <label className="player-attachment-zone mt-5 grid gap-2 text-sm text-white/80">
-            <span>{aiChatPdf ? "มีไฟล์ PDF แนบแล้ว" : "เลือกไฟล์ PDF"}</span>
-            <input accept="application/pdf,.pdf" aria-describedby="pdf-upload-state" className="min-h-12 max-w-full border border-white/20 bg-black p-2 text-sm file:mr-3 file:min-h-9 file:border-0 file:bg-white/10 file:px-3 file:text-white" disabled={!acknowledged || uploading || acknowledgementPending} onChange={(event) => void uploadFile("ai_chat_pdf", event.currentTarget.files?.[0])} type="file" />
-          </label>
-          <p className="mt-3 text-sm text-white/65" id="pdf-upload-state" role="status">
-            {uploading
-              ? `กำลังอัปโหลดไปยังพื้นที่ส่วนตัว${uploadProgress === null ? "" : ` ${uploadProgress}%`}`
-              : aiChatPdf
-                ? `แนบแล้ว: ${uploadName(aiChatPdf)} (${formatFileSize(aiChatPdf.bytes)})`
-                : "ยังไม่ได้เลือกไฟล์ PDF"}
-          </p>
-          <div className="mt-6 border-t border-white/15 pt-5">
-            <label className="grid gap-3 text-sm text-white/85" htmlFor="additional-ai-links">
-              <span className="font-semibold">ลิงก์บทสนทนาจาก AI อื่นที่ใช้เพิ่มเติม</span>
-              <span className="leading-6 text-white/65">ถ้าใช้ AI อื่นนอกจากคู่คิดที่กำหนด ให้ส่งลิงก์แชร์บทสนทนาด้วย (ไม่เกิน 5 ลิงก์ แยกบรรทัดละลิงก์) หากไม่ได้ใช้เพิ่มเติม เว้นว่างได้ ลิงก์นี้ไม่ใช้แทน PDF ของ AI คู่คิด</span>
-              <textarea className="player-input min-h-32 resize-y" id="additional-ai-links" value={ai.linksText} maxLength={10_100}
-                disabled={saving} placeholder="https://…" onChange={event => ai.change({ linksText: event.currentTarget.value })} />
-            </label>
-            <p className="mt-3 text-sm leading-6 text-white/65">ลิงก์ที่ส่งจะเก็บในพื้นที่ส่วนตัวของระบบและใช้สำหรับงานวิจัยโดยทีมที่ได้รับสิทธิ์ ตามระยะเวลาเก็บรักษาเดียวกับงานส่ง การตั้งค่าการแชร์บนบริการ AI ต้นทางยังเป็นไปตามที่คุณเลือก</p>
-            <div className="mt-4 flex flex-wrap items-center gap-3">
-              <button className="player-button" disabled={ai.pending || saving} type="button" onClick={() => void ai.flush()}>{ai.pending ? "กำลังบันทึก…" : "บันทึกข้อมูล AI / ลองอีกครั้ง"}</button>
-              <p className="text-sm text-white/65" role="status">{ai.status || (ai.linksText.trim() ? "โหลดลิงก์ AI ที่บันทึกไว้แล้ว" : "ยังไม่มีลิงก์ AI อื่น")}</p>
-            </div>
-          </div>
-        </Panel>
-      ) : null}
+          {pdfs.length < maxAiPdfFiles ? <label className="player-attachment-zone grid gap-2 text-sm">
+            เพิ่มไฟล์ PDF
+            <input className="w-full min-w-0" type="file" accept="application/pdf,.pdf" disabled={uploading || saving}
+              onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; void uploadFile(file); }} />
+          </label> : null}
+        </div> : null}
+        {pdfs.length ? <ul className="mt-4 grid gap-2">
+          {pdfs.map(file => <li key={file.id} className="flex flex-wrap items-center gap-3 rounded-md border border-white/15 p-3 text-sm">
+            <a className="break-all underline" href={`/api/submissions/${submission.submissionId}/uploads/${file.id}`}>{file.original_name} · {formatFileSize(file.bytes)}</a>
+            {ai.aiCompanionUsed === true ? <label className="player-button cursor-pointer">แทนที่
+              <input aria-label={`แทนที่ ${file.original_name}`} className="sr-only" type="file" accept="application/pdf,.pdf" disabled={uploading || saving}
+                onChange={event => { const next = event.currentTarget.files?.[0]; event.currentTarget.value = ""; void uploadFile(next, file.id); }} />
+            </label> : null}
+            <button aria-label={`ลบ ${file.original_name}`} className="player-button" type="button" disabled={uploading || saving} onClick={() => void removePdf(file.id)}>ลบ</button>
+          </li>)}
+        </ul> : null}
+        {ai.aiCompanionUsed === false && pdfs.length > 0 ? <p className="mt-3 text-sm text-orange-200">{thaiError("REMOVE_AI_PDFS_FIRST")}</p> : null}
+        <p className="mt-3 text-sm text-white/75" role="status">{uploading && uploadProgress !== null ? `กำลังอัปโหลด ${uploadProgress}%` : fileMessage || ai.status}</p>
+        {failedFile ? <button className="player-button mt-3" disabled={uploading || saving} type="button" onClick={() => void uploadFile(failedFile.file, failedFile.replace)}>ลองอัปโหลดอีกครั้ง</button> : null}
+      </Panel>
+      <GameFeedbackPanel {...feedback} disabled={saving} />
       <section className="player-submission-review" data-guide="submit-final" id="submission-stage-final">
         <span className="player-eyebrow">FINAL / ตรวจสอบและส่ง</span>
         <h2>พร้อมยืนยันสิ่งที่คุณคิดแล้วหรือยัง?</h2>
-        <p>{finalRequiresAi
-          ? submission.requirements.requiresPosttest ? "ตรวจคำตอบและ post-test ให้ครบ พร้อมแนบไฟล์ PDF บทสนทนากับ AI" : "ตรวจคำตอบของคดี ระดับความมั่นใจ และ PDF บทสนทนากับ AI ให้ครบก่อนส่ง"
-          : submission.requirements.requiresAnswerForm ? "ตรวจคำตอบและไฟล์ PDF บทสนทนากับ AI ให้ครบ แล้วกดส่งคำตอบ" : "กรอกคำตอบในระบบให้ครบ แล้วแนบไฟล์ PDF บทสนทนากับ AI ก่อนส่งคำตอบ"}</p>
-        {finalRequiresAi ? <p className="player-upload-state" role="status">{submission.uploads.aiChatPdf ? `ไฟล์ AI chat PDF: ${submission.uploads.aiChatPdf.original_name}` : "ยังไม่ได้แนบไฟล์ PDF"}</p> : null}
-        {!ai.aiCompanionUsed ? <p className="player-upload-state">ยังไม่ได้ยืนยันการใช้ AI คู่คิดที่กำหนด <a className="underline" href="#submission-stage-ai-required">กลับไปยืนยันด้านบน</a></p> : null}
+        <p>ตรวจคำตอบและแบบทดสอบของคดีให้ครบก่อนส่ง</p>
+        <p className="player-upload-state">{ai.aiCompanionUsed === true ? `ใช้ AI · แนบ PDF ${pdfs.length} ไฟล์`
+          : ai.aiCompanionUsed === false ? "ไม่ได้ใช้ AI" : "ยังไม่ได้ระบุการใช้ AI"}</p>
         {message ? <p aria-live="polite" className="mt-4 text-sm text-red-200">{message}</p> : null}
-        <InvestigativeAction className="mt-6 w-full sm:w-auto" disabled={!ai.aiCompanionUsed || ai.pending || live.updating || saving || uploading || acknowledgementPending || (finalRequiresAi && (!acknowledged || !submission.uploads.aiChatPdf))} onClick={() => void finalize()}>
+        <InvestigativeAction className="mt-6 w-full sm:w-auto" disabled={ai.aiCompanionUsed === null || live.updating || saving || uploading || (ai.aiCompanionUsed ? !pdfs.length : pdfs.length > 0)} onClick={() => void finalize()}>
           {saving ? "กำลังส่งคำตอบ…" : "ส่งคำตอบ"}
         </InvestigativeAction>
         <p className="mt-3 text-xs leading-5 text-white/50">ยังไม่มั่นใจ? กลับไปเปิดหลักฐานได้ทุกเมื่อ</p>

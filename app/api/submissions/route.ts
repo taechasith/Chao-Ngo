@@ -39,6 +39,8 @@ type RouteQuestionnaire = {
 type SubmissionRow = {
   additional_ai_links_json: string;
   ai_companion_confirmed_at: string | null;
+  ai_used: number | null;
+  ai_research_consent_version: string | null;
   id: string;
   posttest_session_id: string | null;
   questionnaire_session_id: string | null;
@@ -128,8 +130,8 @@ async function loadSubmission(row: SubmissionRow) {
     env.DB.batch([
       env.DB.prepare(
         `SELECT id, original_name, bytes, status FROM uploads
-          WHERE submission_id = ? AND user_id = ? AND kind = 'ai_chat_pdf'
-          ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+          WHERE submission_id = ? AND user_id = ? AND kind = 'ai_chat_pdf' AND status IN ('uploaded','accepted')
+          ORDER BY created_at DESC, rowid DESC`,
       ).bind(row.id, row.user_id),
       env.DB.prepare(
         `SELECT id, original_name, bytes, status FROM uploads
@@ -142,7 +144,8 @@ async function loadSubmission(row: SubmissionRow) {
     ]),
   ]);
 
-  const aiChatPdf = uploadRows[0].results[0] as UploadSummary | undefined;
+  const aiChatPdfs = uploadRows[0].results as UploadSummary[];
+  const aiChatPdf = aiChatPdfs[0];
   const answerAttachment = uploadRows[1].results[0] as UploadSummary | undefined;
   const acknowledgement = uploadRows[2].results[0] as { acknowledged_at: string } | undefined;
 
@@ -157,7 +160,7 @@ async function loadSubmission(row: SubmissionRow) {
   }
   const previousForms = await Promise.all(history.map(item => loadQuestionnaire(item.previous_session_id)));
   return {
-    preparation: { aiCompanionUsed: Boolean(row.ai_companion_confirmed_at), additionalAiLinks: storedAdditionalAiLinks(row.additional_ai_links_json) },
+    preparation: { aiCompanionUsed: row.ai_used === null ? row.status !== "draft" && row.ai_companion_confirmed_at ? true : null : row.ai_used === 1, researchConsent: Boolean(row.ai_research_consent_version), additionalAiLinks: storedAdditionalAiLinks(row.additional_ai_links_json) },
     previousAnswerForm: previousForms[0] ?? null,
     previousAnswerForms: previousForms.filter(Boolean),
     acknowledgement: acknowledgement ?? null,
@@ -171,6 +174,7 @@ async function loadSubmission(row: SubmissionRow) {
     upload: aiChatPdf ?? null,
     uploads: {
       aiChatPdf: aiChatPdf ?? null,
+      aiChatPdfs,
       answerAttachment: answerAttachment ?? null,
     },
   };
@@ -178,7 +182,7 @@ async function loadSubmission(row: SubmissionRow) {
 
 async function getDraft(userId: string, subgameId: string) {
   const row = await env.DB.prepare(
-    `SELECT id, posttest_session_id, questionnaire_session_id, status, reviewer_note, subgame_id, user_id, additional_ai_links_json, ai_companion_confirmed_at
+    `SELECT id, posttest_session_id, questionnaire_session_id, status, reviewer_note, subgame_id, user_id, additional_ai_links_json, ai_companion_confirmed_at, ai_used, ai_research_consent_version
        FROM submissions
       WHERE user_id = ? AND subgame_id = ?
       ORDER BY created_at DESC, rowid DESC

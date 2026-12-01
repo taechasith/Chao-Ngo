@@ -1,4 +1,4 @@
-export type AiPreparation = { aiCompanionUsed: boolean; additionalAiLinks: string[] };
+export type AiPreparation = { aiCompanionUsed: boolean | null; researchConsent?: boolean; additionalAiLinks: string[] };
 export const maxAdditionalAiLinks = 5;
 export function parseAdditionalAiLinks(value: unknown): string[] | null {
   if (!Array.isArray(value) || value.length > maxAdditionalAiLinks) return null;

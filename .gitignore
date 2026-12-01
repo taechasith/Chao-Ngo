@@ -27,3 +27,6 @@ FRONTEND_PHASE_GUIDE(4).md
 
 # PDF.js assets are copied from the pinned dependency at dev/build time.
 /public/pdfjs/
+
+/test-results/
+/playwright-report/

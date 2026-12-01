@@ -2,8 +2,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { parseAdditionalAiLinks, type AiPreparation } from "../ai-preparation";
 
-type Draft = { aiCompanionUsed: boolean; linksText: string };
-const empty: Draft = { aiCompanionUsed: false, linksText: "" };
+type Draft = { aiCompanionUsed: boolean | null; linksText: string; researchConsent: boolean };
+const empty: Draft = { aiCompanionUsed: null, linksText: "", researchConsent: false };
 const storageKey = (id: string) => `chao-ngo:ai-preparation:${id}`;
 export function useAiPreparation(id: string | undefined, initial: AiPreparation | undefined, editable: boolean) {
   const [draft, setDraft] = useState<Draft>(empty);
@@ -14,11 +14,11 @@ export function useAiPreparation(id: string | undefined, initial: AiPreparation 
   const flight = useRef<Promise<boolean> | null>(null);
   useEffect(() => {
     if (!id || current.current.id === id) return;
-    const server = { aiCompanionUsed: Boolean(initial?.aiCompanionUsed), linksText: (initial?.additionalAiLinks ?? []).join("\n") };
+    const server = { aiCompanionUsed: initial?.aiCompanionUsed ?? null, researchConsent: initial?.researchConsent === true, linksText: (initial?.additionalAiLinks ?? []).join("\n") };
     let restored = server;
     if (editable) try {
       const raw = JSON.parse(localStorage.getItem(storageKey(id)) ?? "null") as Draft | null;
-      if (raw && typeof raw.aiCompanionUsed === "boolean" && typeof raw.linksText === "string" && raw.linksText.length <= 10_100) restored = raw;
+      if (raw && (raw.aiCompanionUsed === true || (raw.aiCompanionUsed === false && typeof raw.researchConsent === "boolean")) && typeof raw.linksText === "string" && raw.linksText.length <= 10_100) restored = { ...raw, researchConsent: raw.researchConsent === true };
     } catch { /* Browser storage is optional. */ }
     current.current = { id, draft: restored };
     saved.current = JSON.stringify(server);
@@ -35,7 +35,7 @@ export function useAiPreparation(id: string | undefined, initial: AiPreparation 
   const flush = useCallback(async (): Promise<boolean> => {
     if (flight.current) { if (!(await flight.current)) return false; }
     const snapshot = current.current;
-    if (!snapshot.id || !editable) return true;
+    if (!snapshot.id || !editable || snapshot.draft.aiCompanionUsed === null) return true;
     const raw = JSON.stringify(snapshot.draft);
     if (raw === saved.current) return true;
     const links = parseAdditionalAiLinks(snapshot.draft.linksText.split(/\r?\n/).map(value => value.trim()).filter(Boolean));
@@ -45,7 +45,7 @@ export function useAiPreparation(id: string | undefined, initial: AiPreparation 
       try {
         const response = await fetch(`/api/submissions/${encodeURIComponent(snapshot.id)}/preparation`, {
           method: "PATCH", credentials: "same-origin", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ aiCompanionUsed: snapshot.draft.aiCompanionUsed, additionalAiLinks: links }),
+          body: JSON.stringify({ aiCompanionUsed: snapshot.draft.aiCompanionUsed, additionalAiLinks: links, researchConsent: snapshot.draft.researchConsent }),
         });
         if (!response.ok) throw new Error(response.status === 401 ? "กรุณาเข้าสู่ระบบอีกครั้ง ข้อมูล AI ที่กรอกไว้ยังอยู่" : "ยังบันทึกข้อมูล AI ไม่ได้ ลองอีกครั้งเมื่อเครือข่ายพร้อม");
         if (current.current.id === snapshot.id) {

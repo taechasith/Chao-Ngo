@@ -1,9 +1,9 @@
-import { withD1RetryableErrorHandling } from "../../../../../lib/server/d1-overload";
 import { hasRequiredCasePretest } from "../../../../../lib/server/questionnaires/pretest";
+import { recordSubmissionIssue } from "../../../../../lib/server/submissions/issue-log";
+import { isRetryableD1Error, withD1RetryableErrorHandling } from "../../../../../lib/server/d1-overload";
 import { env } from "cloudflare:workers";
 
 import { requireResearchParticipant } from "../../../../../lib/server/research-access";
-import { aiChatUploadConsentVersion } from "../../../../../lib/server/research-consent-copy";
 import { getResearchRetentionYears } from "../../../../../lib/server/research-retention";
 import { isSameOriginRequest } from "../../../../../lib/server/request-security";
 import { recalculateCompletionForUser } from "../../../../../lib/server/completion";
@@ -75,39 +75,27 @@ function finalizationUpdate(
   submissionId: string,
   userId: string,
   consentVersion: string,
-  requiresAiChatPdf: boolean,
+  aiUsed: number,
   answerSessionId: string | null,
   posttestSessionId: string | null,
 ): D1PreparedStatement {
-  if (requiresAiChatPdf) {
-    return env.DB.prepare(
-      `UPDATE submissions SET status = 'submitted', submitted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ? AND user_id = ? AND status = 'draft'
-          AND questionnaire_session_id IS ? AND posttest_session_id IS ?
-          AND ai_companion_confirmed_at IS NOT NULL
-          AND (questionnaire_session_id IS NULL OR EXISTS (SELECT 1 FROM questionnaire_sessions qs JOIN questionnaires q ON q.id=qs.questionnaire_id WHERE qs.id=submissions.questionnaire_session_id AND q.published=1))
-          AND (posttest_session_id IS NULL OR EXISTS (SELECT 1 FROM questionnaire_sessions qs JOIN questionnaires q ON q.id=qs.questionnaire_id WHERE qs.id=submissions.posttest_session_id AND q.published=1))
-          AND EXISTS (SELECT 1 FROM submission_consent_acknowledgements
-            WHERE submission_id = submissions.id AND user_id = submissions.user_id AND consent_version = ?)
-          AND EXISTS (SELECT 1 FROM consent_records WHERE user_id = submissions.user_id
-            AND consent_version = ? AND research_participation = 1 AND withdrawn_at IS NULL)
-          AND EXISTS (SELECT 1 FROM "user" WHERE id = submissions.user_id AND research_deletion_pending_at IS NULL
-            AND (research_retention_expires_at IS NULL OR research_retention_expires_at > CURRENT_TIMESTAMP))`,
-    ).bind(submissionId, userId, answerSessionId, posttestSessionId, aiChatUploadConsentVersion, consentVersion);
-  }
-
   return env.DB.prepare(
     `UPDATE submissions SET status = 'submitted', submitted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
       WHERE id = ? AND user_id = ? AND status = 'draft'
           AND questionnaire_session_id IS ? AND posttest_session_id IS ?
-          AND ai_companion_confirmed_at IS NOT NULL
+          AND ai_used = ?
+          AND CASE WHEN ai_used = 1 THEN EXISTS (SELECT 1 FROM uploads
+            WHERE submission_id = submissions.id AND user_id = submissions.user_id
+              AND kind = 'ai_chat_pdf' AND status IN ('uploaded','accepted'))
+          ELSE NOT EXISTS (SELECT 1 FROM uploads WHERE submission_id = submissions.id AND user_id = submissions.user_id
+              AND kind = 'ai_chat_pdf' AND status IN ('uploaded','accepted')) END
           AND (questionnaire_session_id IS NULL OR EXISTS (SELECT 1 FROM questionnaire_sessions qs JOIN questionnaires q ON q.id=qs.questionnaire_id WHERE qs.id=submissions.questionnaire_session_id AND q.published=1))
           AND (posttest_session_id IS NULL OR EXISTS (SELECT 1 FROM questionnaire_sessions qs JOIN questionnaires q ON q.id=qs.questionnaire_id WHERE qs.id=submissions.posttest_session_id AND q.published=1))
         AND EXISTS (SELECT 1 FROM consent_records WHERE user_id = submissions.user_id
           AND consent_version = ? AND research_participation = 1 AND withdrawn_at IS NULL)
         AND EXISTS (SELECT 1 FROM "user" WHERE id = submissions.user_id AND research_deletion_pending_at IS NULL
           AND (research_retention_expires_at IS NULL OR research_retention_expires_at > CURRENT_TIMESTAMP))`,
-  ).bind(submissionId, userId, answerSessionId, posttestSessionId, consentVersion);
+  ).bind(submissionId, userId, answerSessionId, posttestSessionId, aiUsed, consentVersion);
 }
 
 async function handlePOST(request: Request, context: RouteContext): Promise<Response> {
@@ -118,11 +106,11 @@ async function handlePOST(request: Request, context: RouteContext): Promise<Resp
 
   const { submissionId } = await context.params;
   const submission = await env.DB.prepare(
-    `SELECT id, subgame_id, questionnaire_session_id, posttest_session_id, status, ai_companion_confirmed_at
+    `SELECT id, subgame_id, questionnaire_session_id, posttest_session_id, status, ai_used
        FROM submissions WHERE id = ? AND user_id = ?`,
   ).bind(submissionId, participant.userId).first<{
     id: string;
-    ai_companion_confirmed_at: string | null;
+    ai_used: number | null;
     posttest_session_id: string | null;
     questionnaire_session_id: string | null;
     status: string;
@@ -148,17 +136,12 @@ async function handlePOST(request: Request, context: RouteContext): Promise<Resp
       `SELECT id, original_name FROM uploads WHERE submission_id = ? AND user_id = ? AND kind = 'answer_attachment'
         AND status IN ('uploaded', 'accepted') ORDER BY created_at DESC, rowid DESC LIMIT 1`,
     ).bind(submissionId, participant.userId),
-    env.DB.prepare(
-      `SELECT id FROM submission_consent_acknowledgements
-        WHERE submission_id = ? AND user_id = ? AND consent_version = ?`,
-    ).bind(submissionId, participant.userId, aiChatUploadConsentVersion),
   ]);
 
   const answerSession = validation[0].results[0] as SubmissionSession | undefined;
   const posttestSession = validation[1].results[0] as SubmissionSession | undefined;
   const aiChatPdf = validation[2].results[0];
   const answerAttachment = validation[3].results[0];
-  const acknowledgement = validation[4].results[0];
 
   if (requirements.requiresAnswerAttachment) {
     const attachment = answerAttachment as { original_name: string } | undefined;
@@ -188,10 +171,9 @@ async function handlePOST(request: Request, context: RouteContext): Promise<Resp
     requirements.requiresPosttest &&
     (!posttestSession?.completed_at || posttestSession.questionnaire_key !== `postgame:${submission.subgame_id}`)
   ) return response({ code: "SUBMISSION_ANSWERS_INCOMPLETE" }, 400);
-  if (requirements.requiresAiChatPdf && !aiChatPdf) return response({ code: "AI_CHAT_PDF_REQUIRED" }, 400);
-  if (requirements.requiresAiChatPdf && !acknowledgement) return response({ code: "ACKNOWLEDGEMENT_REQUIRED" }, 400);
-
-  if (!submission.ai_companion_confirmed_at) return response({ code: "AI_COMPANION_REQUIRED" }, 400);
+  if (submission.ai_used !== 0 && submission.ai_used !== 1) return response({ code: "AI_USAGE_REQUIRED" }, 400);
+  if (submission.ai_used === 1 && !aiChatPdf) return response({ code: "AI_CHAT_PDF_REQUIRED" }, 400);
+  if (submission.ai_used === 0 && aiChatPdf) return response({ code: "REMOVE_AI_PDFS_FIRST" }, 400);
 
   const retentionYears = await getResearchRetentionYears();
   const results = await env.DB.batch([
@@ -199,7 +181,7 @@ async function handlePOST(request: Request, context: RouteContext): Promise<Resp
       submissionId,
       participant.userId,
       participant.consentVersion,
-      requirements.requiresAiChatPdf,
+      submission.ai_used,
       submission.questionnaire_session_id,
       submission.posttest_session_id,
     ),
@@ -224,11 +206,20 @@ async function handlePOST(request: Request, context: RouteContext): Promise<Resp
       WHERE user_id = ? AND completed_at IS NULL AND id IN (?, ?)
       AND EXISTS (SELECT 1 FROM submissions WHERE id = ? AND user_id = ? AND status = 'submitted')`)
       .bind(participant.userId, submission.questionnaire_session_id, submission.posttest_session_id, submissionId, participant.userId),
-  ]);
+  ]).catch(async error => {
+    if (isRetryableD1Error(error)) await recordSubmissionIssue(submissionId, participant.userId, "submission", "DATABASE_BUSY");
+    throw error;
+  });
 
   if ((results[0]?.meta.changes ?? 0) === 0) {
-    const current = await env.DB.prepare("SELECT status, ai_companion_confirmed_at FROM submissions WHERE id=? AND user_id=?").bind(submissionId,participant.userId).first<{status:string; ai_companion_confirmed_at:string|null}>();
-    return response({code:current?.status === "draft" ? !current.ai_companion_confirmed_at ? "AI_COMPANION_REQUIRED" : "QUESTIONNAIRE_UPDATED" : "SUBMISSION_ALREADY_FINALIZED"},409);
+    const current = await env.DB.prepare(`SELECT s.status, s.ai_used,
+      EXISTS (SELECT 1 FROM uploads WHERE submission_id=s.id AND user_id=s.user_id
+        AND kind='ai_chat_pdf' AND status IN ('uploaded','accepted')) AS has_pdf
+      FROM submissions s WHERE s.id=? AND s.user_id=?`)
+      .bind(submissionId, participant.userId).first<{ status: string; ai_used: number | null; has_pdf: number }>();
+    if (current?.status !== "draft") return response({ code: "SUBMISSION_ALREADY_FINALIZED" }, 409);
+    const aiChanged = current.ai_used !== submission.ai_used || Boolean(current.has_pdf) !== Boolean(aiChatPdf);
+    return response({ code: aiChanged ? "SUBMISSION_CHANGED" : "QUESTIONNAIRE_UPDATED" }, 409);
   }
   return response({ completion: await recalculateCompletionForUser(participant.userId), retentionYears, status: "submitted" }, 201);
 }

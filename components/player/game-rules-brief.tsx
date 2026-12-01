@@ -9,7 +9,7 @@ export function GameRulesBrief() {
       <ol>
         <li><strong>01</strong><div><b>อ่าน</b><span>เปิด Timeline และไฟล์ที่เกี่ยวข้อง</span></div></li>
         <li><strong>02</strong><div><b>คิด</b><span>ใช้หลักฐานตอบโจทย์ของคดี ไม่ต้องเดาคำตอบจากชื่อเรื่อง</span></div></li>
-        <li><strong>03</strong><div><b>คุย</b><span>ใช้ AI คู่คิดตามเงื่อนไขงานวิจัย แล้วเก็บบทสนทนาเป็น PDF</span></div></li>
+        <li><strong>03</strong><div><b>คุย</b><span>หากใช้ AI คู่คิด ให้เก็บบทสนทนาที่เกี่ยวข้องเป็น PDF</span></div></li>
         <li><strong>04</strong><div><b>ส่ง</b><span>ตอบคำถามของคดี ทำ post-test และแนบไฟล์ให้ครบ</span></div></li>
       </ol>
       <div className="player-game-brief-cases">

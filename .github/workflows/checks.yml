@@ -22,3 +22,5 @@ jobs:
       - run: npm run build
         env:
           NEXT_PUBLIC_TURNSTILE_SITE_KEY: 1x00000000000000000000AA
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e:submission
