@@ -83,6 +83,14 @@ jobs:
           npm run lint
           npm test
 
+      - name: Test submission flow in a local browser
+        run: |
+          npx playwright install --with-deps chromium
+          npm run build
+          npm run test:e2e:submission
+        env:
+          NEXT_PUBLIC_TURNSTILE_SITE_KEY: 1x00000000000000000000AA
+
       - name: Verify Cloudflare credentials
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -133,6 +141,16 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: c24fed68f8dc59cc339bd821d215bba8
           WRANGLER_LOG_PATH: ${{ runner.temp }}/chao-ngo-data-check.log
+
+      - name: Verify the admin enforces the new PDF research consent policy
+        run: |
+          node --input-type=module <<'NODE'
+          const endpoint = "https://chaongoadmin.creativelabth.com/api/admin/game-feedback";
+          const response = await fetch(endpoint, { redirect: "error", signal: AbortSignal.timeout(10000) });
+          if (response.status !== 401 || response.headers.get("x-chao-ngo-ai-pdf-policy") !== "ai-conversation-opt-in-v1") {
+            throw new Error("Deploy the matching admin release before deploying player PDF submission.");
+          }
+          NODE
 
       - name: Deploy to Cloudflare
         run: npm run deploy

@@ -80,3 +80,8 @@ if (!rows[7].some(index => index.name === "submissions_user_subgame_created_idx"
 }
 console.log(JSON.stringify({ environment: remote ? "production" : "local", profileSchemaReady: true, counts: rows[1], reviewSchemaReady: true, integrity: rows[4] }, null, 2));
 if (rows[4].some(row => row.submissions_missing_answer_session !== 0)) process.exit(1);
+
+if (!rows[5].some(row => row.name === "0025_submission_ai_and_game_feedback.sql")) {
+  console.error("Apply reviewed migration 0025_submission_ai_and_game_feedback.sql before deploying.");
+  process.exit(1);
+}

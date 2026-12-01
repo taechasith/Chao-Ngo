@@ -1,3 +1,4 @@
+import { PATCH as preparation } from "../../app/api/submissions/[submissionId]/preparation/route";
 import { readFile, readdir } from 'node:fs/promises';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { beforeAll, afterAll, it, expect, vi } from 'vitest';
@@ -37,6 +38,7 @@ beforeAll(async()=>{
   await env.DB.prepare("INSERT INTO questionnaire_sessions(id,user_id,questionnaire_id,completed_at) VALUES ('cq2-old-receipt',?,'questionnaire-submission-ka-maimee-v3',CURRENT_TIMESTAMP)").bind(owner).run();
   await env.DB.prepare("INSERT INTO responses(id,session_id,question_id,value_json) SELECT 'cq2-old-answer','cq2-old-receipt',id,'\"Original answer\"' FROM questions WHERE questionnaire_id='questionnaire-submission-ka-maimee-v3' AND question_key='case_summary'").run();
   await env.DB.batch(unstable_splitSqlQuery(await readFile('migrations/0023_question_pack_v2.sql','utf8')).map(sql=>env.DB.prepare(sql)));
+  await env.DB.batch(unstable_splitSqlQuery(await readFile('migrations/0025_submission_ai_and_game_feedback.sql','utf8')).map(sql=>env.DB.prepare(sql)));
 },30000);
 afterAll(async()=>{await mf?.dispose();});
 it('returns a retryable response when D1 cannot load or start a pretest', async () => {
@@ -83,6 +85,7 @@ it.each(cases)('gates %s, saves its baseline once, and requires AI PDF plus post
   expect(submission.posttestForm.questions).toHaveLength(21);
   expect(submission.requirements).toMatchObject({requiresAiChatPdf:true,requiresAnswerAttachment:false,requiresAiChatLink:false,requiresPosttest:true});
   for (const form of [submission.answerForm,submission.posttestForm]) await fill({sessionId:form.sessionId,questionnaire:{id:form.id,questions:form.questions}});
+  expect((await preparation(req('PATCH', {aiCompanionUsed:true,additionalAiLinks:[]}),{params:Promise.resolve({submissionId:submission.submissionId})})).status).toBe(200);
   const blocked=await finalize(req(),{params:Promise.resolve({submissionId:submission.submissionId})});
   expect(blocked.status).toBe(400); expect(await blocked.json()).toMatchObject({code:'AI_CHAT_PDF_REQUIRED'});
   expect(await getSubmissionRequirements(env.DB,subgameId,submission.answerForm.sessionId)).toMatchObject({requiresAiChatPdf:true,requiresPosttest:true});

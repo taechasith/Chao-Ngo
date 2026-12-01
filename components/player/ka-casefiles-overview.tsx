@@ -93,7 +93,7 @@ export function KaCasefilesOverview({ cases, unavailable }: { cases: PlayerCase[
         <div>
           <span className="player-eyebrow">SUBMISSION / ส่งคำอธิบาย</span>
           <h2>สรุปคดี พร้อมส่ง PDF บทสนทนา AI</h2>
-          <p>ตอบ 5 คำถามเกี่ยวกับบทสรุป เหตุผล ปัญหาด้าน Finance หรือ Bio นวัตกรรม และความมั่นใจ แล้วแนบ PDF บทสนทนา AI สำหรับงานวิจัย</p>
+          <p>ตอบ 5 คำถามเกี่ยวกับบทสรุป เหตุผล ปัญหาด้าน Finance หรือ Bio นวัตกรรม และความมั่นใจ แล้วแนบ PDF บทสนทนาหากใช้ AI</p>
         </div>
         <Link className="player-button" href="/play">กลับไปเลือกแฟ้มอื่น</Link>
       </section>

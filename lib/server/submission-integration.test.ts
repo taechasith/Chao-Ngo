@@ -1,3 +1,4 @@
+import { samplePdf } from "./testing/sample-pdf";
 import { readFile, readdir } from "node:fs/promises";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -11,6 +12,8 @@ import { isWithinPlayerMutationLimit } from "./request-limits";
 import { GET as getSubmission, POST as startSubmission } from "../../app/api/submissions/route";
 import { POST as consent } from "../../app/api/research-consent/route";
 import { POST as acknowledge, DELETE as revokeAcknowledgement } from "../../app/api/submissions/[submissionId]/acknowledgement/route";
+import { GET as readFeedback, PUT as saveFeedback } from "../../app/api/submissions/[submissionId]/feedback/route";
+import { GET as readPdf, DELETE as removePdf } from "../../app/api/submissions/[submissionId]/uploads/[uploadId]/route";
 import { POST as upload } from "../../app/api/submissions/[submissionId]/uploads/route";
 import { POST as revise } from "../../app/api/submissions/[submissionId]/revise/route";
 import { PATCH as preparation } from "../../app/api/submissions/[submissionId]/preparation/route";
@@ -42,7 +45,7 @@ const request = (method = "POST", body?: unknown, user: string | null = owner, o
 );
 const context = (submissionId: string) => ({ params: Promise.resolve({ submissionId }) });
 const sessionContext = (sessionId: string) => ({ params: Promise.resolve({ sessionId }) });
-const pdf = new TextEncoder().encode("%PDF-1.7\n1 0 obj <</Type /Catalog>> endobj\n%%EOF\n");
+const pdf = samplePdf();
 function fileRequest(bytes: Uint8Array = pdf, mime = "application/pdf", name = "chat.pdf", user = owner) {
   const form = new FormData();
   form.set("file", new File([bytes as BlobPart], name, { type: mime }));
@@ -63,7 +66,7 @@ beforeAll(async () => {
   env.DB = await mf.getD1Database("DB") as unknown as D1Database;
   env.PRIVATE_UPLOADS = await mf.getR2Bucket("PRIVATE_UPLOADS") as unknown as R2Bucket;
   env.PUBLIC_ASSETS = await mf.getR2Bucket("PUBLIC_ASSETS") as unknown as R2Bucket;
-  for (const name of (await readdir("migrations")).filter((name) => name.endsWith(".sql") && name < "0023").sort()) {
+  for (const name of (await readdir("migrations")).filter((name) => name.endsWith(".sql") && (name < "0023" || name.startsWith("0025_"))).sort()) {
     const statements = unstable_splitSqlQuery(await readFile(`migrations/${name}`, "utf8"));
     await env.DB.batch(statements.map((statement) => env.DB.prepare(statement)));
   }
@@ -121,10 +124,11 @@ describe("B6 legacy instruments retain real D1/private R2 contracts", () => {
     expect((await preparation(request("PATCH", { aiCompanionUsed: false, additionalAiLinks: [] }), context(id))).status).toBe(200);
   });
 
-  it("validates current PDF acknowledgement, MIME, signature, and limits", async () => {
+  it("validates AI choice, MIME, signature, and limits without requiring research opt-in", async () => {
     expect((await upload(fileRequest(), context(id))).status).toBe(403);
     expect((await acknowledge(request("POST", { acknowledged: true, consentVersion: "old" }), context(id))).status).toBe(400);
     expect((await acknowledge(request("POST", { acknowledged: true, consentVersion: aiChatUploadConsentVersion }), context(id))).status).toBe(201);
+    expect((await preparation(request("PATCH", { aiCompanionUsed: true, additionalAiLinks: [] }), context(id))).status).toBe(200);
     expect((await upload(fileRequest(pdf, "text/html"), context(id))).status).toBe(400);
     expect((await upload(fileRequest(pdf, "application/pdf", "chat.html"), context(id))).status).toBe(400);
     expect((await upload(fileRequest(new TextEncoder().encode("not a real PDF document")), context(id))).status).toBe(400);
@@ -136,6 +140,29 @@ describe("B6 legacy instruments retain real D1/private R2 contracts", () => {
     key = (await env.DB.prepare("SELECT private_r2_key FROM uploads WHERE submission_id = ?").bind(id).first<{ private_r2_key: string }>())!.private_r2_key;
     expect(await env.PRIVATE_UPLOADS.head(key)).not.toBeNull();
     expect(await env.PUBLIC_ASSETS.head(key)).toBeNull();
+  });
+
+  it("replaces draft PDFs privately and keeps feedback separate from the case answers", async () => {
+    const input = { G01: 4, G07: ["slow"], G08: "QA note" };
+    expect((await saveFeedback(request("PUT", { G07: ["none", "slow"] }), context(id))).status).toBe(400);
+    expect((await saveFeedback(request("PUT", input, stranger), context(id))).status).toBe(404);
+    expect((await saveFeedback(request("PUT", input), context(id))).status).toBe(200);
+    expect(await (await readFeedback(request("GET"), context(id))).json()).toEqual({ answers: input });
+    expect((await readFeedback(request("GET", undefined, stranger), context(id))).status).toBe(404);
+    const second = await upload(fileRequest(samplePdf("second file"), "application/pdf", "second.pdf"), context(id));
+    expect(second.status).toBe(201);
+    const entry = (await second.json()) as { upload: { id: string } };
+    const ctx = (uploadId: string) => ({ params: Promise.resolve({ submissionId: id, uploadId }) });
+    expect((await readPdf(request("GET", undefined, stranger), ctx(entry.upload.id))).status).toBe(404);
+    expect((await readPdf(request("GET"), ctx(entry.upload.id))).status).toBe(200);
+    const replacement = fileRequest(samplePdf("new file"), "application/pdf", "new.pdf");
+    replacement.headers.set("X-Replace-Upload", entry.upload.id);
+    const replaced = await upload(replacement, context(id));
+    expect(replaced.status).toBe(201);
+    expect((await readPdf(request("GET"), ctx(entry.upload.id))).status).toBe(404);
+    const result = (await replaced.json()) as { upload: { id: string } };
+    expect((await removePdf(request("DELETE"), ctx(result.upload.id))).status).toBe(204);
+    expect(await (await getSubmission(request("GET"))).json()).toMatchObject({ submission: { uploads: { aiChatPdfs: [{ original_name: "chat.pdf" }] } } });
   });
 
   it("requires all five K.A. answers and a private AI PDF without accepting slides", async () => {
@@ -174,9 +201,9 @@ describe("B6 legacy instruments retain real D1/private R2 contracts", () => {
     expect((await complete(request("POST", undefined, stranger), sessionContext(ka.answerForm.sessionId))).status).toBe(200);
     expect((await finalize(request("POST", undefined, stranger), context(ka.submissionId))).status).toBe(400);
     expect((await acknowledge(request("POST", { acknowledged:true,consentVersion:aiChatUploadConsentVersion }, stranger), context(ka.submissionId))).status).toBe(201);
-    expect((await upload(fileRequest(pdf,"application/pdf","QA-ai.pdf",stranger), context(ka.submissionId))).status).toBe(201);
-    expect(await (await finalize(request("POST", undefined, stranger), context(ka.submissionId))).json()).toMatchObject({ code: "AI_COMPANION_REQUIRED" });
     expect((await preparation(request("PATCH", { aiCompanionUsed: true, additionalAiLinks: [] }, stranger), context(ka.submissionId))).status).toBe(200);
+    expect(await (await finalize(request("POST", undefined, stranger), context(ka.submissionId))).json()).toMatchObject({ code: "AI_CHAT_PDF_REQUIRED" });
+    expect((await upload(fileRequest(pdf,"application/pdf","QA-ai.pdf",stranger), context(ka.submissionId))).status).toBe(201);
     expect((await finalize(request("POST", undefined, stranger), context(ka.submissionId))).status).toBe(201);
     const restored = await (await getSubmission(new Request(`https://example.test/api/submissions?subgameId=${kaSubgameId}`, { headers: { "x-test-user": stranger } }))).json() as { submission: { status: string; answerForm: { responses: Record<string, unknown> } } };
     expect(restored.submission.status).toBe("submitted");
@@ -191,7 +218,7 @@ describe("B6 legacy instruments retain real D1/private R2 contracts", () => {
     expect((await answer(request("PUT", { questionId: confidence.id, value: 5 }, stranger), sessionContext(ka.answerForm.sessionId))).status).toBe(409);
   });
 
-  it("uses Bio for WA VE and submits its answers with only an AI PDF", async () => {
+  it("uses Bio for WA VE and submits without a PDF when AI was not used", async () => {
     const created = await startSubmission(request("POST", { subgameId: "subgame-ka-wa-ve" }, stranger));
     const { submission: ka } = await created.json() as { submission: { submissionId: string; answerForm: { sessionId: string; questions: { id: string; key: string; type: string; promptTh: string }[] } } };
     expect(ka.answerForm.questions[2].promptTh).toContain("Bio");
@@ -200,12 +227,10 @@ describe("B6 legacy instruments retain real D1/private R2 contracts", () => {
       expect((await answer(request("PUT", { questionId: q.id, value }, stranger), sessionContext(ka.answerForm.sessionId))).status).toBe(200);
     }
     expect((await complete(request("POST", undefined, stranger), sessionContext(ka.answerForm.sessionId))).status).toBe(200);
-    expect(await (await finalize(request("POST", undefined, stranger), context(ka.submissionId))).json()).toMatchObject({ code: "AI_CHAT_PDF_REQUIRED" });
+    expect(await (await finalize(request("POST", undefined, stranger), context(ka.submissionId))).json()).toMatchObject({ code: "AI_USAGE_REQUIRED" });
     expect((await finalize(request("POST", undefined, stranger), context(ka.submissionId))).status).toBe(400);
-    expect((await acknowledge(request("POST", { acknowledged:true,consentVersion:aiChatUploadConsentVersion }, stranger), context(ka.submissionId))).status).toBe(201);
-    expect((await upload(fileRequest(pdf,"application/pdf","QA-ai.pdf",stranger), context(ka.submissionId))).status).toBe(201);
-    expect(await (await finalize(request("POST", undefined, stranger), context(ka.submissionId))).json()).toMatchObject({ code: "AI_COMPANION_REQUIRED" });
-    expect((await preparation(request("PATCH", { aiCompanionUsed: true, additionalAiLinks: [] }, stranger), context(ka.submissionId))).status).toBe(200);
+    expect((await preparation(request("PATCH", { aiCompanionUsed: false, additionalAiLinks: [] }, stranger), context(ka.submissionId))).status).toBe(200);
+    expect((await upload(fileRequest(pdf,"application/pdf","QA-ai.pdf",stranger), context(ka.submissionId))).status).toBe(403);
     expect((await finalize(request("POST", undefined, stranger), context(ka.submissionId))).status).toBe(201);
   });
 
@@ -239,13 +264,12 @@ describe("B6 legacy instruments retain real D1/private R2 contracts", () => {
       expect((await complete(request(), sessionContext(form.sessionId))).status).toBe(200);
     }
     expect((await answer(request("PUT", { questionId: draft.answerForm.questions[0].id, value: "late" }), sessionContext(draft.answerForm.sessionId))).status).toBe(409);
-    await revokeAcknowledgement(request("DELETE"), context(id));
-    expect((await finalize(request(), context(id))).status).toBe(400);
-    await acknowledge(request("POST", { acknowledged: true, consentVersion: aiChatUploadConsentVersion }), context(id));
+    expect((await revokeAcknowledgement(request("DELETE"), context(id))).status).toBe(200);
+    expect((await preparation(request("PATCH", { aiCompanionUsed: false, additionalAiLinks: [] }), context(id))).status).toBe(200);
   });
 
   it("finalizes once, restores the receipt and anchors retention to submission", async () => {
-    expect(await (await finalize(request("POST", undefined, owner), context(id))).json()).toMatchObject({ code: "AI_COMPANION_REQUIRED" });
+    expect(await (await finalize(request("POST", undefined, owner), context(id))).json()).toMatchObject({ code: "REMOVE_AI_PDFS_FIRST" });
     expect((await preparation(request("PATCH", { aiCompanionUsed: true, additionalAiLinks: [] }, owner), context(id))).status).toBe(200);
     expect((await finalize(request(), context(id))).status).toBe(201);
     const first = await env.DB.prepare('SELECT research_retention_expires_at FROM "user" WHERE id = ?').bind(owner).first();
@@ -299,9 +323,8 @@ describe("B6 legacy instruments retain real D1/private R2 contracts", () => {
     for (const form of [loaded.submission.answerForm, loaded.submission.posttestForm]) expect((await complete(request(), sessionContext(form.sessionId))).status).toBe(200);
     expect((await finalize(request(), context(next.submissionId))).status).toBe(400);
     await acknowledge(request("POST", { acknowledged: true, consentVersion: aiChatUploadConsentVersion }), context(next.submissionId));
-    expect((await upload(fileRequest(), context(next.submissionId))).status).toBe(201);
-    expect(await (await finalize(request("POST", undefined, owner), context(next.submissionId))).json()).toMatchObject({ code: "AI_COMPANION_REQUIRED" });
     expect((await preparation(request("PATCH", { aiCompanionUsed: true, additionalAiLinks: [] }, owner), context(next.submissionId))).status).toBe(200);
+    expect((await upload(fileRequest(), context(next.submissionId))).status).toBe(201);
     expect((await finalize(request(), context(next.submissionId))).status).toBe(201);
     expect((await recalculateCompletionForUser(owner)).letterEligible).toBe(true);
     expect(await env.PRIVATE_UPLOADS.head(key)).not.toBeNull();
@@ -416,8 +439,8 @@ describe("onboarding saves personal data and resumes without writing consent aga
     }
     expect((await complete(request("POST", undefined, user), sessionContext(draft.submission.answerForm.sessionId))).status).toBe(200);
     expect((await acknowledge(request("POST", { acknowledged:true,consentVersion:aiChatUploadConsentVersion }, user), context(id))).status).toBe(201);
-    expect((await upload(fileRequest(pdf,"application/pdf","QA-ai.pdf",user), context(id))).status).toBe(201);
     expect((await preparation(request("PATCH", { aiCompanionUsed: true, additionalAiLinks: [] }, user), context(id))).status).toBe(200);
+    expect((await upload(fileRequest(pdf,"application/pdf","QA-ai.pdf",user), context(id))).status).toBe(201);
     const database = env.DB;
     env.DB = {
       prepare(sql: string) {
@@ -454,8 +477,8 @@ describe("admin publication racing a player submit",()=>{
     for(const q of submission.answerForm.questions) expect((await answer(request("PUT",{questionId:q.id,value:q.type==="scale"?4:"Synthetic QA preserved answer"},user),sessionContext(submission.answerForm.sessionId))).status).toBe(200);
     await complete(request("POST",undefined,user),sessionContext(submission.answerForm.sessionId));
     await acknowledge(request("POST",{acknowledged:true,consentVersion:aiChatUploadConsentVersion},user),context(id));
-    await upload(fileRequest(pdf,"application/pdf","QA-ai.pdf",user),context(id));
     expect((await preparation(request("PATCH", { aiCompanionUsed: true, additionalAiLinks: [] }, user), context(id))).status).toBe(200);
+    await upload(fileRequest(pdf,"application/pdf","QA-ai.pdf",user),context(id));
     const db=env.DB;let published=false;
     env.DB={prepare:db.prepare.bind(db),batch:async(statements:D1PreparedStatement[])=>{
       if(statements.length===4&&!published) {
