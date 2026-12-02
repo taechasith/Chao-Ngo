@@ -662,7 +662,7 @@ body.machine #topnav,body.machine #layout{display:none}
   .thought-path-line{transition:none;transform:scaleX(1)}
 }
 </style>
-</head>
+<link rel="stylesheet" href="/landing-pages/player-layer.css"></head>
 <body>
 
 <div id="canvas-container">
@@ -993,7 +993,7 @@ mind@chao-ngo:~$ </pre>
 
 
 
-<script type="importmap">{"imports":{"three":"https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.module.min.js"}}</script>
+<script type="importmap">{"imports":{"three":"/vendor/three.module.min.js"}}</script>
 <script type="module">
 import * as THREE from 'three';
 
@@ -1813,7 +1813,7 @@ async function loadCharacter(b64, opts) {
       if (m.extensions) delete m.extensions.KHR_materials_pbrSpecularGlossiness;
     }
 
-    const { GLTFLoader } = await import('https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/loaders/GLTFLoader.js');
+    const { GLTFLoader } = await import('/vendor/three/addons/loaders/GLTFLoader.js');
     const loader = new GLTFLoader();
     loader.parse(glbJoin(stripped, buf, bin), '', (gltf) => {
       const root = gltf.scene;
@@ -1857,7 +1857,7 @@ async function loadCharacter(b64, opts) {
 let caseCorpse = null;
 async function loadCaseCorpse() {
   try {
-    const { GLTFLoader } = await import('https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/loaders/GLTFLoader.js');
+    const { GLTFLoader } = await import('/vendor/three/addons/loaders/GLTFLoader.js');
     const loader = new GLTFLoader();
     loader.load('/node-zone-hero/low_poly_covered_corpse.glb', (gltf) => {
       const root = gltf.scene;
@@ -5393,5 +5393,5 @@ window.ThreeUITerrainPlume = { mountTerrainPlume, TERRAIN_PLUME_DEFAULTS, SCENE_
   }
 })();
 </script>
-</body>
+<script src="/landing-pages/player-layer.js"></script></body>
 </html>
